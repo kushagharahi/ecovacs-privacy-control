@@ -59,7 +59,7 @@ python3 robot_patches/deploy_bot.py --build \
   --lb-hot-switch
 ```
 Optional flags:
-- `--custom-sounds "98:My Sound,99:Another Sound"` — writes `/data/custom_sounds.json` for custom `/data/res/snd/*.ogg` voice prompts.
+- `--custom-sounds "98:My Sound,99:Another Sound"` — writes `/data/custom_sounds.json` for custom `/data/music/EN/*.ogg` voice prompts (see [custom_sounds/README.md](custom_sounds/README.md) for automated conversion and wipe-safe sound deployment).
 - `--verify-only` — inspect running processes, listening ports, disk usage, and MD5 without modifying files.
 
 **What this installs on the robot:**
@@ -324,7 +324,7 @@ The controller exposes a local REST API on port `8000`:
 - [x] One-click deployment script for custom firmware patches (`robot_patches/deploy.py`)
 - [ ] Integration tests via firmware emulation in QEMU
 - [ ] Fix reboots causing a blind search for dock
-- [ ] Fix soundboard dropdown preventing from selecting the selected sound
+- [x] Fix soundboard dropdown preventing from selecting the selected sound
 
 ---
 

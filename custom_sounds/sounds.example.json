@@ -1,0 +1,10 @@
+{
+  "98": {
+    "name": "Custom Greeting",
+    "file": "custom-greeting.ogg"
+  },
+  "99": {
+    "name": "Custom Chime",
+    "file": "custom-chime.ogg"
+  }
+}

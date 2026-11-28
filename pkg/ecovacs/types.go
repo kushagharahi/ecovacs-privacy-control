@@ -215,7 +215,7 @@ func InitSounds() {
 		}
 	}
 
-	// 3. Scan CUSTOM_SOUNDS_DIR or /data/music/EN for descriptive filenames like "98_do_not_come.ogg"
+	// 3. Scan CUSTOM_SOUNDS_DIR or /data/music/EN for descriptive filenames like "98_custom_greeting.ogg"
 	soundDir := os.Getenv("CUSTOM_SOUNDS_DIR")
 	if soundDir == "" {
 		if _, err := os.Stat("/data/music/EN"); err == nil {

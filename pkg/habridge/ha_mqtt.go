@@ -18,6 +18,8 @@ type HADeviceInfo struct {
 	SwVersion    string   `json:"sw_version"`
 }
 
+const SoundboardIdleOption = "Select sound..."
+
 // PublishHADiscovery publishes all Home Assistant MQTT Auto-Discovery payloads for the OZMO 930.
 func PublishHADiscovery(client mqtt.Client, haPrefix, topicPrefix, sn string) error {
 	// First, clear old discovery topics so entity names stay clean
@@ -188,11 +190,12 @@ func PublishHADiscovery(client mqtt.Client, haPrefix, topicPrefix, sn string) er
 	publishJSON(client, fmt.Sprintf("%s/number/ozmo_930_vol/config", haPrefix), volumeConfig)
 
 	// 7. Select Entity: Soundboard (Voice Prompts from ecovacs.AvailableSounds)
-	soundOptions := make([]string, 0, len(ecovacs.AvailableSounds))
+	soundOptions := make([]string, 0, len(ecovacs.AvailableSounds)+1)
 	for id, name := range ecovacs.AvailableSounds {
 		soundOptions = append(soundOptions, fmt.Sprintf("%02d: %s", id, name))
 	}
 	sort.Strings(soundOptions)
+	soundOptions = append([]string{SoundboardIdleOption}, soundOptions...)
 
 	soundConfig := map[string]interface{}{
 		"name":          "Voice Prompt Soundboard",
@@ -204,6 +207,7 @@ func PublishHADiscovery(client mqtt.Client, haPrefix, topicPrefix, sn string) er
 		"icon":          "mdi:account-voice",
 	}
 	publishJSON(client, fmt.Sprintf("%s/select/ozmo_930_snd/config", haPrefix), soundConfig)
+	client.Publish(fmt.Sprintf("%s/last_sound", topicPrefix), 0, true, SoundboardIdleOption)
 
 	log.Printf("[HA-MQTT] Auto-Discovery published to %s/ (vacuum.ecovacs_deebot_ozmo_930, camera.ecovacs_deebot_ozmo_930_map_data)", haPrefix)
 	return nil

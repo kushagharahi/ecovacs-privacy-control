@@ -50,10 +50,11 @@ squashfs-root/
 *.tmp
 *.pid
 
-# Local test audio files (keep persistent assets in designated folders)
+# Local audio files & private custom sound manifests
 **/*.ogg
-/*.wav
-/*.mp3
+**/*.wav
+**/*.mp3
+custom_sounds/sounds.json
 
 # Local credentials, certificates & private keys
 *.key

@@ -24,13 +24,13 @@ func TestDynamicSoundLoading(t *testing.T) {
 	}
 
 	// Dynamic test 1: Load from CUSTOM_SOUNDS environment variable
-	os.Setenv("CUSTOM_SOUNDS", `{"98": "Do not come", "99": "I'm gonna come"}`)
+	os.Setenv("CUSTOM_SOUNDS", `{"98": "Custom Greeting", "99": "Custom Chime"}`)
 	InitSounds()
-	if AvailableSounds[Sound(98)] != "Do not come" {
-		t.Errorf("Expected sound 98 to be 'Do not come', got '%s'", AvailableSounds[Sound(98)])
+	if AvailableSounds[Sound(98)] != "Custom Greeting" {
+		t.Errorf("Expected sound 98 to be 'Custom Greeting', got '%s'", AvailableSounds[Sound(98)])
 	}
-	if AvailableSounds[Sound(99)] != "I'm gonna come" {
-		t.Errorf("Expected sound 99 to be 'I'm gonna come', got '%s'", AvailableSounds[Sound(99)])
+	if AvailableSounds[Sound(99)] != "Custom Chime" {
+		t.Errorf("Expected sound 99 to be 'Custom Chime', got '%s'", AvailableSounds[Sound(99)])
 	}
 
 	// Dynamic test 2: Load from directory with descriptive filenames

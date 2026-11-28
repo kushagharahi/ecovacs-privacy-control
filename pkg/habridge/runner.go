@@ -605,13 +605,20 @@ func (b *Bridge) subscribeTopics(c mqtt.Client, subPrefix, publishPrefix string)
 	})
 
 	c.Subscribe(fmt.Sprintf("%s/play_sound", subPrefix), 0, func(_ mqtt.Client, m mqtt.Message) {
-		val := string(m.Payload())
+		val := strings.TrimSpace(string(m.Payload()))
+		if val == "" || val == SoundboardIdleOption {
+			return
+		}
 		parts := strings.Split(val, ":")
 		soundID, err := strconv.Atoi(strings.TrimSpace(parts[0]))
 		if err == nil {
 			log.Printf("[CMD] Play sound prompt ID %d", soundID)
 			b.callAPI(fmt.Sprintf("/playSound?sid=%d", soundID))
-			c.Publish(fmt.Sprintf("%s/last_sound", publishPrefix), 0, true, val)
+			lastSoundTopic := fmt.Sprintf("%s/last_sound", publishPrefix)
+			c.Publish(lastSoundTopic, 0, true, val)
+			time.AfterFunc(250*time.Millisecond, func() {
+				c.Publish(lastSoundTopic, 0, true, SoundboardIdleOption)
+			})
 		}
 	})
 
