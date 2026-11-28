@@ -101,10 +101,7 @@
 #define GAP_OPEN_DIST_MM    520.0f  /* Minimum ray clearance for an open exit sector */
 #define GAP_MIN_SECTORS     4       /* Minimum 20-deg open gap width */
 
-/* Bump cluster & bump-stuck recovery */
-#define BUMP_CLUSTER_WIN_MS  15000
-#define BUMP_CLUSTER_DIST    3
-#define BUMP_CLUSTER_TRIG    3
+/* Jammed-bumper stuck recovery */
 #define STUCK_PULSE_AFTER_MS 1600
 #define STUCK_PULSE_DUR_MS   240
 #define STUCK_PULSE_COOLDOWN 4000
@@ -179,14 +176,9 @@ static int      g_unhook_dir      = 1;
 static int      g_unhook_aim_ms   = 0;
 static int      g_unhook_turn_dir = 1; /* +1 = left (+deg), -1 = right (-deg) */
 
-/* Bump cluster & last pose state */
+/* Last known grid pose */
 static int      g_last_gx = -1;
 static int      g_last_gy = -1;
-static int      g_cluster_gx = -1;
-static int      g_cluster_gy = -1;
-static int      g_cluster_hits = 0;
-static uint64_t g_cluster_start_ms = 0;
-static uint64_t g_last_bump_ev_ms  = 0;
 
 /* Bump-stuck anti-deadlock state */
 static uint64_t g_stuck_start_ms = 0;
@@ -784,7 +776,8 @@ void adjustSpeed(float left, float right) {
 }
 
 /*
- * 2. Bump cluster tracker -> feeds spatial stuck heat-map in libdirectpath
+ * 2. Bump pose tracker (updates last grid pose for real stuck/stall handlers without
+ *    marking normal furniture/wall taps as danger zones)
  */
 void dwb_bumpUpdateInGridMapAndReduced(float x, float y, float theta) {
     if (!is_medusa_process()) {
@@ -802,42 +795,10 @@ void dwb_bumpUpdateInGridMapAndReduced(float x, float y, float theta) {
     mm_to_grid400(x, y, &gx, &gy);
     if (gx < 0 || gx >= 400 || gy < 0 || gy >= 400) return;
 
-    uint64_t t = now_ms();
-    int trigger_heat = 0;
-
     pthread_mutex_lock(&g_nav_mutex);
     g_last_gx = gx;
     g_last_gy = gy;
-
-    /* Debounce sustained single bumper contact (350ms) so 1 wall tap != 6 cluster hits */
-    if (g_last_bump_ev_ms != 0 && (t - g_last_bump_ev_ms) < 350) {
-        pthread_mutex_unlock(&g_nav_mutex);
-        return;
-    }
-    g_last_bump_ev_ms = t;
-
-    if (g_cluster_hits > 0 &&
-        (t - g_cluster_start_ms) <= BUMP_CLUSTER_WIN_MS &&
-        abs(gx - g_cluster_gx) <= BUMP_CLUSTER_DIST &&
-        abs(gy - g_cluster_gy) <= BUMP_CLUSTER_DIST) {
-        g_cluster_hits++;
-        if (g_cluster_hits == BUMP_CLUSTER_TRIG ||
-            (g_cluster_hits > BUMP_CLUSTER_TRIG && (g_cluster_hits % 3) == 0)) {
-            trigger_heat = 1;
-        }
-    } else {
-        g_cluster_gx = gx;
-        g_cluster_gy = gy;
-        g_cluster_hits = 1;
-        g_cluster_start_ms = t;
-    }
     pthread_mutex_unlock(&g_nav_mutex);
-
-    if (trigger_heat) {
-        log_msg("[NAV-BOOST] Bump cluster (%d hits) at grid (%d,%d) -> recording stuck heat\n",
-                g_cluster_hits, gx, gy);
-        report_heat(gx, gy, 2);
-    }
 }
 
 /*

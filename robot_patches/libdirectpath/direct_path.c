@@ -37,11 +37,11 @@
 #define COEF_LOW_PEN_2      5
 #define COEF_LOW_PEN_3      0
 
-/* Spatial stuck heat-map (inspired by Ozmo 950 librobot_stuck_handler) */
+/* Spatial stuck heat-map (recorded strictly on real stuck/stall/detrap events) */
 #define MAX_HEAT_ZONES      32
-#define HEAT_RADIUS_CELLS   2    /* 200mm radius around stuck/bump-trap spot */
+#define HEAT_RADIUS_CELLS   1    /* Tight 100mm neighbor radius so doorways stay passable */
 #define HEAT_DECAY_SEC      600  /* 10-minute linear decay */
-#define HEAT_PENALTY_UNIT   60   /* Extra A* step cost per heat level */
+#define HEAT_PENALTY_UNIT   45   /* Extra A* step cost per heat level */
 
 typedef int (*astar_exe_G2G_NextRoom02_fn)(
     float dest_x, float dest_y,
@@ -422,7 +422,7 @@ static int line_has_clearance(const int32_t *map, int x0, int y0, int x1, int y1
         if (x != x0 || y != y0) {
             if (x != x1 || y != y1) {
                 if (cell_clearance(map, x, y) < min_clr) return 0;
-                if (cell_stuck_heat(x, y) >= 2) return 0;
+                if (cell_stuck_heat(x, y) >= 4) return 0;
             }
         }
         if (x == x1 && y == y1) break;
@@ -823,7 +823,8 @@ int findpathInt400(int width, int height,
      * (eliminates 45/90-deg stair-stepping while preserving >=6 samples for FUN_000257e0
      * and accurate cell-distance counts for room ordering). */
     if (len > 2) {
-        uint8_t min_clr = (p1 <= COEF_LOW_PEN_1) ? 1 : 2;
+        /* Require >= 300mm (clr >= 3) wall margin for LOS shortcuts so corners keep ~12cm cushion */
+        uint8_t min_clr = (p1 <= COEF_LOW_PEN_1) ? 1 : 3;
         int vlen = smooth_path_los(map, g_ws.tmp_path, len, g_ws.los_verts, min_clr);
         len = subdivide_los_segments(g_ws.los_verts, vlen, g_ws.tmp_path, GRID_CELLS);
     }
