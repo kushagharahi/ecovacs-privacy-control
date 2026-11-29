@@ -47,7 +47,9 @@ python3 custom_sounds/deploy_sounds.py --robot-ip <ROBOT_IP> --verify-only
 
 ## 3. Adding a New Custom Sound
 
-### Option A: One-Step Convert + Register + Deploy (`deploy_sounds.py --add`)
+> **Drop-in Shortcut**: You can also simply drop any `.mp3`, `.wav`, `.m4a`, or `.ogg` file directly into `custom_sounds/` and run `python3 custom_sounds/deploy_sounds.py --robot-ip <ROBOT_IP>` — unregistered files (and non-Vorbis `.ogg` clips like Opus) are automatically transcoded to 16 kHz mono Vorbis with 350 ms padding, added to `custom_sounds/sounds.json`, and deployed.
+
+### Option A: Explicit `--add` (Custom Display Name / Slug / ID)
 
 Requires `ffmpeg` with `libvorbis` installed locally:
 

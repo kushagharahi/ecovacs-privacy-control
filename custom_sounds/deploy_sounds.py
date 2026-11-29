@@ -111,11 +111,41 @@ def pick_sound_id(manifest, slug):
     return str(candidate)
 
 
+def probe_audio_stream(path):
+    """Return (codec_name, sample_rate, channels) using ffprobe, or (None, None, None)."""
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "a:0",
+        "-show_entries",
+        "stream=codec_name,sample_rate,channels",
+        "-of",
+        "json",
+        path,
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            return None, None, None
+        data = json.loads(res.stdout)
+        streams = data.get("streams", [])
+        if not streams:
+            return None, None, None
+        s = streams[0]
+        return s.get("codec_name"), int(s.get("sample_rate", 0)), int(s.get("channels", 0))
+    except Exception:
+        return None, None, None
+
+
 def convert_audio_to_ogg(input_path, output_path, delay_ms=350):
     """
     Convert input audio to 16kHz mono Vorbis OGG with 350ms lead-in padding
     to prevent initial syllable cutoff from RK3188 DAC wake-up latency.
+    Safe when input_path == output_path (writes via temporary file).
     """
+    tmp_out = output_path + ".converting.ogg"
     cmd = [
         "ffmpeg",
         "-y",
@@ -132,15 +162,72 @@ def convert_audio_to_ogg(input_path, output_path, delay_ms=350):
         "1",
         "-c:a",
         "libvorbis",
-        output_path,
+        tmp_out,
     ]
-    print(f"[CONVERT] {os.path.basename(input_path)} -> {os.path.basename(output_path)} (16kHz mono OGG, +{delay_ms}ms pad)")
+    print(f"[CONVERT] {os.path.basename(input_path)} -> {os.path.basename(output_path)} (16kHz mono Vorbis OGG, +{delay_ms}ms pad)")
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
+        if os.path.exists(tmp_out):
+            os.remove(tmp_out)
         print(f"[ERROR] ffmpeg failed:\n{res.stderr}")
         sys.exit(1)
+    os.replace(tmp_out, output_path)
     size_kb = os.path.getsize(output_path) / 1024.0
     print(f"[CONVERT] Wrote {output_path} ({size_kb:.1f} KiB, MD5 {calc_md5(output_path)})")
+
+
+def auto_discover_new_files(sounds_dir, manifest, delay_ms=350):
+    """
+    Automatically ingest any unregistered .ogg/.mp3/.wav/.m4a/.aac/.flac/.opus
+    files dropped into custom_sounds/, transcoding to 16kHz mono Vorbis OGG (+350ms pad)
+    and registering them in sounds.json.
+    """
+    registered_files = {entry["file"] for entry in manifest.values()}
+    audio_exts = {".ogg", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".opus", ".webm"}
+    changed = False
+
+    for fname in sorted(os.listdir(sounds_dir)):
+        if fname.startswith(".") or fname.endswith(".converting.ogg"):
+            continue
+        stem, ext = os.path.splitext(fname)
+        ext_lower = ext.lower()
+        if ext_lower not in audio_exts:
+            continue
+
+        slug = slugify(stem)
+        target_ogg_name = f"{slug}.ogg"
+        src_path = os.path.join(sounds_dir, fname)
+        dst_path = os.path.join(sounds_dir, target_ogg_name)
+
+        if fname in registered_files or target_ogg_name in registered_files:
+            # Still verify existing .ogg is 16kHz mono Vorbis (e.g. if overwritten with raw Opus OGG)
+            if os.path.isfile(dst_path):
+                codec, rate, ch = probe_audio_stream(dst_path)
+                if codec and (codec != "vorbis" or rate != 16000 or ch != 1):
+                    print(f"[FIX-FORMAT] {target_ogg_name} is {codec}/{rate}Hz/{ch}ch; transcoding to 16kHz mono Vorbis...")
+                    convert_audio_to_ogg(dst_path, dst_path, delay_ms=delay_ms)
+            continue
+
+        codec, rate, ch = probe_audio_stream(src_path)
+        needs_convert = (ext_lower != ".ogg") or (codec is not None and (codec != "vorbis" or rate != 16000 or ch != 1))
+        if needs_convert:
+            convert_audio_to_ogg(src_path, dst_path, delay_ms=delay_ms)
+            if os.path.abspath(src_path) != os.path.abspath(dst_path) and os.path.exists(src_path):
+                os.remove(src_path)
+        elif os.path.abspath(src_path) != os.path.abspath(dst_path):
+            os.replace(src_path, dst_path)
+
+        display_name = stem.replace("-", " ").replace("_", " ").strip().capitalize()
+        sid = pick_sound_id(manifest, slug)
+        manifest[sid] = {
+            "name": display_name,
+            "file": target_ogg_name,
+        }
+        registered_files.add(target_ogg_name)
+        changed = True
+        print(f"[AUTO-ADD] Registered SID {sid}: '{display_name}' ({target_ogg_name})")
+
+    return changed
 
 
 def generate_autostart_hook():
@@ -301,6 +388,9 @@ def main():
         }
         save_manifest(args.manifest, manifest)
         print(f"[MANIFEST] Registered SID {sid}: '{display_name}' ({slug}.ogg) in {os.path.basename(args.manifest)}")
+
+    if auto_discover_new_files(sounds_dir, manifest, delay_ms=args.delay_ms):
+        save_manifest(args.manifest, manifest)
 
     if args.no_deploy:
         return
