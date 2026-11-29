@@ -80,7 +80,7 @@ func setupApi(ctx context.Context, apiPort string) error {
 func getMapData(res http.ResponseWriter, req *http.Request) {
 	publishXML(GetMapM)
 	publishXML(GetMapSet)
-	publishXML(GetMapVirtualWalls)
+	pollVirtualWallsIfStale()
 	publishXML(IfHaveMap)
 	publishXML(GetMapSt)
 	publishXML(SetMapAutoReport(true))
@@ -104,7 +104,7 @@ func getMapData(res http.ResponseWriter, req *http.Request) {
 type MapGridResponse = ecovacs.MapGridResponse
 
 func handleMapGrid(res http.ResponseWriter, req *http.Request) {
-	publishXML(GetMapVirtualWalls)
+	pollVirtualWallsIfStale()
 	grid, minX, minY, maxX, maxY := GetMapGridRaw()
 	w, h := 0, 0
 	if len(grid) > 0 {
@@ -277,8 +277,9 @@ func handleVirtualRestrictions(res http.ResponseWriter, req *http.Request) {
 		msid := ActiveMsid
 		restrictionsLock.Unlock()
 
-		// Publish XML SetM to robot
+		// Publish XML SetM to robot and re-sync firmware virtual wall IDs after brief commit delay
 		publishXML(SetVirtualRestrictions(msid, payload.VirtualWalls, payload.NoGoAreas))
+		invalidateVirtualWallsPoll(virtualWallsSettleDelay)
 		log.Printf("[MAP] Sent SetVirtualRestrictions (msid=%s): %d walls, %d zones", msid, len(payload.VirtualWalls), len(payload.NoGoAreas))
 
 		res.Header().Set("Content-Type", "application/json")
@@ -570,6 +571,7 @@ func handleMove(res http.ResponseWriter, req *http.Request) {
 
 func handleRecoverMap(res http.ResponseWriter, req *http.Request) {
 	publishXML(RecoverMap)
+	invalidateVirtualWallsPoll(virtualWallsSettleDelay)
 	res.Header().Set("Content-Type", "application/json")
 	res.WriteHeader(http.StatusOK)
 	_, _ = res.Write([]byte(`{"status":"success","action":"RecoverMap"}`))

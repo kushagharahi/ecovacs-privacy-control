@@ -168,7 +168,9 @@ func (s *XmppBotSession) sendInitialQueries() {
 	_ = s.SendCommand(GetSleepStatus)
 	_ = s.SendCommand(GetMapM)
 	_ = s.SendCommand(GetMapSet)
-	_ = s.SendCommand(GetMapVirtualWalls)
+	if err := s.SendCommand(GetMapVirtualWalls); err == nil {
+		markVirtualWallsPolledAt(time.Now())
+	}
 	_ = s.SendCommand(IfHaveMap)
 	_ = s.SendCommand(GetMapSt)
 	_ = s.SendCommand(GetTrM)

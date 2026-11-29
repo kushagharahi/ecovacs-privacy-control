@@ -634,3 +634,144 @@ func TestMapStNoneClearsCachedMapAndServesNoMapPlaceholder(t *testing.T) {
 		t.Fatal("expected non-empty JPEG placeholder body")
 	}
 }
+
+func TestVirtualWallsPollThrottlingAndInvalidation(t *testing.T) {
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+
+	var (
+		sentMu   sync.Mutex
+		sentMsgs []string
+	)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 4096)
+		for {
+			n, err := clientConn.Read(buf)
+			if n > 0 {
+				sentMu.Lock()
+				sentMsgs = append(sentMsgs, string(buf[:n]))
+				sentMu.Unlock()
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	botLock.Lock()
+	origBot := activeXmppBot
+	activeXmppBot = &XmppBotSession{
+		conn:    serverConn,
+		sn:      "E0000000000000000000",
+		jid:     "E0000000000000000000@115.ecosys.net/atom",
+		isReady: true,
+	}
+	botLock.Unlock()
+
+	restrictionsLock.Lock()
+	origRestr := DiscoveredRestrictions
+	origLastPoll := lastVirtualWallsPoll
+	DiscoveredRestrictions = nil
+	lastVirtualWallsPoll = time.Time{}
+	restrictionsLock.Unlock()
+
+	mapMutex.Lock()
+	origInfo := mapInfo
+	mapInfo = MapInfo{mapGrid: [][]byte{{1, 2}, {2, 1}}}
+	mapMutex.Unlock()
+
+	defer func() {
+		_ = serverConn.Close()
+		_ = clientConn.Close()
+		<-done
+
+		botLock.Lock()
+		activeXmppBot = origBot
+		botLock.Unlock()
+
+		restrictionsLock.Lock()
+		DiscoveredRestrictions = origRestr
+		lastVirtualWallsPoll = origLastPoll
+		restrictionsLock.Unlock()
+
+		mapMutex.Lock()
+		mapInfo = origInfo
+		mapMutex.Unlock()
+	}()
+
+	countVWPolls := func() int {
+		time.Sleep(15 * time.Millisecond)
+		sentMu.Lock()
+		defer sentMu.Unlock()
+		cnt := 0
+		for _, msg := range sentMsgs {
+			if strings.Contains(msg, `td="GetMapSet"`) && strings.Contains(msg, `tp="vw"`) {
+				cnt++
+			}
+		}
+		return cnt
+	}
+
+	// 1. First /mapGrid polls virtual walls once; repeated rapid /mapGrid calls within 60s are throttled.
+	for i := 0; i < 5; i++ {
+		rec := httptest.NewRecorder()
+		handleMapGrid(rec, httptest.NewRequest("GET", "/mapGrid", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("unexpected status code %d", rec.Code)
+		}
+	}
+	if got := countVWPolls(); got != 1 {
+		t.Fatalf("expected exactly 1 virtual-wall poll across 5 /mapGrid calls, got %d", got)
+	}
+
+	// 2. Map clear resets poll timer so the next /mapGrid re-polls immediately.
+	clearCachedMapState()
+	mapMutex.Lock()
+	mapInfo = MapInfo{mapGrid: [][]byte{{1, 2}, {2, 1}}}
+	mapMutex.Unlock()
+
+	rec := httptest.NewRecorder()
+	handleMapGrid(rec, httptest.NewRequest("GET", "/mapGrid", nil))
+	if got := countVWPolls(); got != 2 {
+		t.Fatalf("expected virtual-wall re-poll after clearCachedMapState, got %d", got)
+	}
+
+	// 3. POST /virtualRestrictions preserves optimistic cache during settle window, then re-syncs once elapsed.
+	postBody := bytes.NewBufferString(`{"virtual_walls":[[100,200,300,400]],"no_go_areas":[]}`)
+	postRec := httptest.NewRecorder()
+	handleVirtualRestrictions(postRec, httptest.NewRequest("POST", "/virtualRestrictions", postBody))
+	if postRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on POST /virtualRestrictions, got %d", postRec.Code)
+	}
+	handleMapGrid(httptest.NewRecorder(), httptest.NewRequest("GET", "/mapGrid", nil))
+	if got := countVWPolls(); got != 2 {
+		t.Fatalf("expected no immediate re-poll inside settle window, got %d", got)
+	}
+
+	invalidateVirtualWallsPoll(0)
+	handleMapGrid(httptest.NewRecorder(), httptest.NewRequest("GET", "/mapGrid", nil))
+	if got := countVWPolls(); got != 3 {
+		t.Fatalf("expected virtual-wall re-poll after invalidation, got %d", got)
+	}
+
+	// 4. Stale virtual restriction IDs omitted from firmware MapSet(vw) are pruned.
+	restrictionsLock.Lock()
+	DiscoveredRestrictions = []VirtualRestriction{
+		{ID: 0, Type: "virtual_wall", Points: []int{100, 200, 300, 400}},
+		{ID: 1, Type: "virtual_wall", Points: []int{500, 600, 700, 800}},
+	}
+	restrictionsLock.Unlock()
+
+	handleVirtualWallsSet("1", map[string]interface{}{
+		"m": map[string]interface{}{"-mid": "2", "-p": "1"},
+	})
+	restrictionsLock.Lock()
+	remaining := len(DiscoveredRestrictions)
+	restrictionsLock.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected stale restriction IDs to be pruned when only sentinel mid=2 remains, got %d", remaining)
+	}
+}

@@ -130,6 +130,7 @@ func handleResponse(cmdName string, msgValues map[string]interface{}) error {
 						publishXML(GetMapM)
 						publishXML(GetMapSet)
 						publishXML(GetMapVirtualWalls)
+						markVirtualWallsPolledAt(time.Now())
 					}
 				}
 			}
@@ -523,11 +524,55 @@ func pointInPolygon(x, y int, poly [][2]int) bool {
 
 type VirtualRestriction = ecovacs.VirtualRestriction
 
+const (
+	virtualWallsPollInterval = 60 * time.Second
+	virtualWallsSettleDelay  = 2 * time.Second
+)
+
 var (
 	restrictionsLock       sync.Mutex
 	DiscoveredRestrictions []VirtualRestriction
+	lastVirtualWallsPoll   time.Time
 	ActiveMsid             = "7"
 )
+
+func markVirtualWallsPolledAt(now time.Time) {
+	restrictionsLock.Lock()
+	lastVirtualWallsPoll = now
+	restrictionsLock.Unlock()
+}
+
+func invalidateVirtualWallsPoll(after time.Duration) {
+	restrictionsLock.Lock()
+	if after <= 0 {
+		lastVirtualWallsPoll = time.Time{}
+	} else {
+		lastVirtualWallsPoll = time.Now().Add(-virtualWallsPollInterval + after)
+	}
+	restrictionsLock.Unlock()
+}
+
+func pollVirtualWallsIfStale() bool {
+	bot := getActiveXmppBot()
+	if bot == nil || !bot.IsReady() {
+		return false
+	}
+	now := time.Now()
+	restrictionsLock.Lock()
+	if !lastVirtualWallsPoll.IsZero() && now.Sub(lastVirtualWallsPoll) < virtualWallsPollInterval {
+		restrictionsLock.Unlock()
+		return false
+	}
+	lastVirtualWallsPoll = now
+	restrictionsLock.Unlock()
+
+	if err := bot.SendCommand(GetMapVirtualWalls); err != nil {
+		log.Printf("[PUBLISH-XMPP] Error: %v", err)
+		invalidateVirtualWallsPoll(0)
+		return false
+	}
+	return true
+}
 
 func isSentinelVirtualRestriction(coords []int) bool {
 	if len(coords) == 0 {
@@ -763,6 +808,24 @@ func handleVirtualWallsSet(msid string, valuesMap map[string]interface{}) {
 		return
 	}
 
+	activeIDs := make(map[int]bool, len(vmMids))
+	for _, mid := range vmMids {
+		if id, err := strconv.Atoi(mid); err == nil {
+			activeIDs[id] = true
+		}
+	}
+	if len(activeIDs) > 0 {
+		restrictionsLock.Lock()
+		filtered := DiscoveredRestrictions[:0]
+		for _, r := range DiscoveredRestrictions {
+			if activeIDs[r.ID] {
+				filtered = append(filtered, r)
+			}
+		}
+		DiscoveredRestrictions = filtered
+		restrictionsLock.Unlock()
+	}
+
 	for _, mid := range vmMids {
 		publishXML(PullMType("vw", msid, mid))
 	}
@@ -923,6 +986,7 @@ func clearCachedMapState() {
 
 	restrictionsLock.Lock()
 	DiscoveredRestrictions = []VirtualRestriction{}
+	lastVirtualWallsPoll = time.Time{}
 	restrictionsLock.Unlock()
 
 	pathLock.Lock()
