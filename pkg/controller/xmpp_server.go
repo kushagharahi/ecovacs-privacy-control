@@ -420,7 +420,7 @@ func handleXmppClient(conn net.Conn, tlsConfig *tls.Config) {
 
 		switch se := token.(type) {
 		case xml.StartElement:
-			log.Printf("[XMPP-TAG] <%s:%s>", se.Name.Space, se.Name.Local)
+			xmppDebugf("[XMPP-TAG] <%s:%s>", se.Name.Space, se.Name.Local)
 
 			switch se.Name.Local {
 			case "stream":
@@ -441,7 +441,7 @@ func handleXmppClient(conn net.Conn, tlsConfig *tls.Config) {
 					authPayload := strings.TrimSpace(string(authStanza.Inner))
 					decodedBytes, _ := base64.StdEncoding.DecodeString(authPayload)
 					decodedStr := string(decodedBytes)
-					log.Printf("[XMPP-AUTH] Raw SASL payload: %q", decodedStr)
+					xmppDebugf("[XMPP-AUTH] Raw SASL payload: %q", decodedStr)
 
 					// Parse SN
 					parts := strings.Split(decodedStr, "\x00")
@@ -467,6 +467,11 @@ func handleXmppClient(conn net.Conn, tlsConfig *tls.Config) {
 					iqType := getAttr(iqStanza.Attrs, "type")
 					iqID := getAttr(iqStanza.Attrs, "id")
 					innerXml := string(iqStanza.Inner)
+					if strings.EqualFold(iqType, "result") && strings.TrimSpace(innerXml) == "" {
+						// Standard empty XMPP IQ acknowledgement — skip noise and routing
+						xmppDebugf("[XMPP-IQ] Type=%s ID=%s Inner=", iqType, iqID)
+						continue
+					}
 					log.Printf("[XMPP-IQ] Type=%s ID=%s Inner=%s", iqType, iqID, innerXml)
 
 					if strings.Contains(innerXml, "<bind") {
@@ -538,7 +543,36 @@ func handleXmppClient(conn net.Conn, tlsConfig *tls.Config) {
 	}
 }
 
+func isBareCtlAck(msgMap map[string]interface{}) bool {
+	var ctlMap map[string]interface{}
+	if ctlVal, ok := msgMap["ctl"].(map[string]interface{}); ok {
+		ctlMap = ctlVal
+	} else if qMap, ok := msgMap["query"].(map[string]interface{}); ok {
+		if ctlVal, ok := qMap["ctl"].(map[string]interface{}); ok {
+			ctlMap = ctlVal
+		}
+	}
+	if len(ctlMap) == 0 {
+		return false
+	}
+	retVal, hasRet := ctlMap["-ret"].(string)
+	if !hasRet || !strings.EqualFold(retVal, "ok") {
+		return false
+	}
+	for k := range ctlMap {
+		if k != "-ret" && k != "-id" && k != "-xmlns" {
+			return false
+		}
+	}
+	return true
+}
+
 func handleIqStanza(bot *XmppBotSession, iq Stanza) {
+	iqType := getAttr(iq.Attrs, "type")
+	if strings.EqualFold(iqType, "result") && strings.TrimSpace(string(iq.Inner)) == "" {
+		return
+	}
+
 	reconstructedXml, err := xml.Marshal(iq)
 	if err != nil {
 		log.Printf("[XMPP] Error marshaling stanza: %v", err)
@@ -643,10 +677,12 @@ func handleIqStanza(bot *XmppBotSession, iq Stanza) {
 	}
 
 	if cmdName != "" {
-		log.Printf("[XMPP-ROUTER] Routing command: %s", cmdName)
+		xmppDebugf("[XMPP-ROUTER] Routing command: %s", cmdName)
 		if err := handleResponse(cmdName, msgMap); err != nil {
 			log.Printf("[XMPP-ROUTER] handleResponse error for %s: %v", cmdName, err)
 		}
+	} else if strings.EqualFold(iqType, "result") || isBareCtlAck(msgMap) {
+		xmppDebugf("[XMPP-ROUTER] Ignored ACK stanza: %s", rawString)
 	} else {
 		log.Printf("[XMPP-ROUTER] Could not extract td from stanza: %s", rawString)
 	}

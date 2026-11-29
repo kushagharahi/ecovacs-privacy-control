@@ -109,6 +109,7 @@ func main() {
 	flag.StringVar(&ctrlCfg.ServerIP, "server-ip", habridge.GetEnv("SERVER_IP", "127.0.0.1"), "Advertised server IP for lookup response")
 	flag.StringVar(&ctrlCfg.RobotIP, "robot-ip", habridge.GetEnv("ROBOT_IP", "127.0.0.1"), "Robot IP address")
 	flag.BoolVar(&ctrlCfg.LocalRobot, "local-robot", true, "Run directly on the robot (local filesystem triggers instead of telnet)")
+	flag.BoolVar(&ctrlCfg.DebugXmpp, "debug-xmpp", false, "Log raw per-stanza XMPP traffic and high-frequency telemetry")
 	flag.StringVar(&ctrlCfg.CertCacheDir, "cert-cache-dir", defaultCertCacheDir(), "Directory to cache generated TLS XMPP cert/key")
 
 	flag.StringVar(&mqttListen, "mqtt-listen", habridge.GetEnv("MQTT_LISTEN", ":1883"), "Embedded MQTT broker listen address ('off' to disable)")

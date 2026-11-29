@@ -28,6 +28,13 @@ type Config struct {
 	KeyFile      string
 	CertCacheDir string
 	LocalRobot   bool
+	DebugXmpp    bool
+}
+
+func xmppDebugf(format string, args ...interface{}) {
+	if cfgGlobal.DebugXmpp {
+		log.Printf(format, args...)
+	}
 }
 
 // ApplyDefaults populates empty fields from standard environment variables and defaults.
@@ -63,6 +70,10 @@ func (c *Config) ApplyDefaults() {
 	}
 	if !c.LocalRobot && isLoopbackHost(c.RobotIP) {
 		c.LocalRobot = true
+	}
+	if !c.DebugXmpp {
+		v := strings.ToLower(strings.TrimSpace(getEnv("DEBUG_XMPP", "")))
+		c.DebugXmpp = v == "1" || v == "true" || v == "yes"
 	}
 }
 

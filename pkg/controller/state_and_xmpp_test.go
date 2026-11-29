@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"encoding/xml"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -773,5 +774,80 @@ func TestVirtualWallsPollThrottlingAndInvalidation(t *testing.T) {
 	restrictionsLock.Unlock()
 	if remaining != 0 {
 		t.Fatalf("expected stale restriction IDs to be pruned when only sentinel mid=2 remains, got %d", remaining)
+	}
+}
+
+func TestEmptyIqResultAckAndPerPacketNoiseSuppressed(t *testing.T) {
+	origWriter := log.Writer()
+	origDebug := cfgGlobal.DebugXmpp
+	cfgGlobal.DebugXmpp = false
+
+	var logBuf bytes.Buffer
+	log.SetOutput(&logBuf)
+	defer func() {
+		log.SetOutput(origWriter)
+		cfgGlobal.DebugXmpp = origDebug
+	}()
+
+	// 1. Empty <iq type="result" .../> ACK must not log "Could not extract td from stanza"
+	emptyResultIQ := Stanza{
+		XMLName: xml.Name{Local: "iq"},
+		Attrs: []xml.Attr{
+			{Name: xml.Name{Local: "type"}, Value: "result"},
+			{Name: xml.Name{Local: "id"}, Value: "1358863861979780196"},
+		},
+		Inner: nil,
+	}
+	handleIqStanza(&XmppBotSession{}, emptyResultIQ)
+
+	// 2. Bare <ctl id="..." ret="ok"/> command ACK must not emit router warning
+	bareCtlAckIQ := Stanza{
+		XMLName: xml.Name{Local: "iq"},
+		Attrs:   []xml.Attr{{Name: xml.Name{Local: "type"}, Value: "set"}},
+		Inner:   []byte(`<query xmlns='com:ctl'><ctl id='9999' ret='ok'/></query>`),
+	}
+	handleIqStanza(&XmppBotSession{}, bareCtlAckIQ)
+
+	if logBuf.Len() != 0 {
+		t.Fatalf("expected zero router warnings on empty/bare ACKs, got:\n%s", logBuf.String())
+	}
+
+	// 3. Real incoming telemetry omits redundant [XMPP-ROUTER] / [RESP] lines when DebugXmpp=false,
+	// while WriteRaw still logs [XMPP-OUT].
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+	go func() {
+		buf := make([]byte, 1024)
+		_, _ = clientConn.Read(buf)
+	}()
+	sess := &XmppBotSession{conn: serverConn, isReady: true}
+	_ = sess.WriteRaw(`<iq type="set" id="1"><query xmlns="com:ctl"><ctl td="GetChargeState"/></query></iq>`)
+
+	chargeIQ := Stanza{
+		XMLName: xml.Name{Local: "iq"},
+		Attrs:   []xml.Attr{{Name: xml.Name{Local: "type"}, Value: "set"}},
+		Inner:   []byte(`<query xmlns='com:ctl'><ctl id='1111' ret='ok'><charge type='SlotCharging'/></ctl></query>`),
+	}
+	handleIqStanza(sess, chargeIQ)
+
+	out := logBuf.String()
+	if !strings.Contains(out, "[XMPP-OUT]") {
+		t.Fatalf("expected [XMPP-OUT] to remain visible, got:\n%s", out)
+	}
+	if strings.Contains(out, "[XMPP-ROUTER]") || strings.Contains(out, "[RESP]") {
+		t.Fatalf("expected redundant [XMPP-ROUTER] and [RESP] wrapper lines suppressed, got:\n%s", out)
+	}
+
+	// 4. Genuinely unrecognized non-ACK stanzas still log a router warning
+	logBuf.Reset()
+	unknownIQ := Stanza{
+		XMLName: xml.Name{Local: "iq"},
+		Attrs:   []xml.Attr{{Name: xml.Name{Local: "type"}, Value: "set"}},
+		Inner:   []byte(`<query xmlns='com:ctl'><ctl mystery='42'/></query>`),
+	}
+	handleIqStanza(&XmppBotSession{}, unknownIQ)
+	if !strings.Contains(logBuf.String(), "Could not extract td from stanza") {
+		t.Fatalf("expected router warning for genuinely unknown stanza, got:\n%s", logBuf.String())
 	}
 }

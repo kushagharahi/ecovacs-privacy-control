@@ -81,7 +81,7 @@ var pullMpReqMap = make(map[string]int)
 var pullMpLock sync.Mutex
 
 func handleResponse(cmdName string, msgValues map[string]interface{}) error {
-	log.Printf("[RESP] %s", cmdName)
+	xmppDebugf("[RESP] %s", cmdName)
 
 	if msgValues == nil {
 		return nil
