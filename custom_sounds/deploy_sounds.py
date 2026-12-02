@@ -139,13 +139,50 @@ def probe_audio_stream(path):
         return None, None, None
 
 
-def convert_audio_to_ogg(input_path, output_path, delay_ms=350):
+def measure_volume_db(path):
+    """Return (mean_db, max_db) via ffmpeg volumedetect, or (None, None)."""
+    cmd = ["ffmpeg", "-hide_banner", "-i", path, "-af", "volumedetect", "-f", "null", "-"]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        mean_m = re.search(r"mean_volume:\s*([-\d.]+)\s*dB", res.stderr)
+        max_m = re.search(r"max_volume:\s*([-\d.]+)\s*dB", res.stderr)
+        if mean_m and max_m:
+            return float(mean_m.group(1)), float(max_m.group(1))
+    except Exception:
+        pass
+    return None, None
+
+
+def compute_auto_gain_db(input_path, target_mean_db=-11.0, target_peak_db=-0.2, max_boost_db=20.0):
     """
-    Convert input audio to 16kHz mono Vorbis OGG with 350ms lead-in padding
-    to prevent initial syllable cutoff from RK3188 DAC wake-up latency.
+    Compute clean makeup gain (dB) for quiet clips without single-pass loudnorm
+    pumping on short soundboard effects. Paired with alimiter to prevent clipping.
+    """
+    mean_db, max_db = measure_volume_db(input_path)
+    if mean_db is None or max_db is None:
+        return 0.0
+    peak_gain = max(0.0, target_peak_db - max_db)
+    mean_gain = max(0.0, target_mean_db - mean_db)
+    gain = max(peak_gain, min(mean_gain, peak_gain + 4.0))
+    return round(min(gain, max_boost_db), 1)
+
+
+def convert_audio_to_ogg(input_path, output_path, delay_ms=350, normalize=True):
+    """
+    Convert input audio to 16kHz mono Vorbis OGG with automatic loudness boost
+    (for quiet clips) and 350ms lead-in padding for RK3188 DAC wake-up latency.
     Safe when input_path == output_path (writes via temporary file).
     """
     tmp_out = output_path + ".converting.ogg"
+    filters = []
+    gain_db = compute_auto_gain_db(input_path) if normalize else 0.0
+    if gain_db >= 1.0:
+        filters.append(f"volume={gain_db:.1f}dB")
+        filters.append("alimiter=limit=0.97:attack=5:release=50:level=disabled")
+    if delay_ms > 0:
+        filters.append(f"adelay={delay_ms}:all=1")
+    af_chain = ",".join(filters) if filters else "anull"
+
     cmd = [
         "ffmpeg",
         "-y",
@@ -155,7 +192,7 @@ def convert_audio_to_ogg(input_path, output_path, delay_ms=350):
         "-i",
         input_path,
         "-af",
-        f"adelay={delay_ms}:all=1",
+        af_chain,
         "-ar",
         "16000",
         "-ac",
@@ -164,7 +201,9 @@ def convert_audio_to_ogg(input_path, output_path, delay_ms=350):
         "libvorbis",
         tmp_out,
     ]
-    print(f"[CONVERT] {os.path.basename(input_path)} -> {os.path.basename(output_path)} (16kHz mono Vorbis OGG, +{delay_ms}ms pad)")
+    gain_note = f", +{gain_db:.1f}dB boost" if gain_db >= 1.0 else ""
+    pad_note = f", +{delay_ms}ms pad" if delay_ms > 0 else ""
+    print(f"[CONVERT] {os.path.basename(input_path)} -> {os.path.basename(output_path)} (16kHz mono Vorbis OGG{gain_note}{pad_note})")
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         if os.path.exists(tmp_out):
