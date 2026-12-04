@@ -512,7 +512,15 @@ func (b *Bridge) subscribeTopics(c mqtt.Client, subPrefix, publishPrefix string)
 		cmd := string(m.Payload())
 		log.Printf("[CMD] Received vacuum command: %s", cmd)
 		switch cmd {
-		case "start", "clean":
+		case "resume":
+			b.CancelActiveGoTo()
+			b.callAPI("/silentGoto?enable=0")
+			b.callAPI("/clean?act=resume")
+		case "start":
+			b.CancelActiveGoTo()
+			b.callAPI("/silentGoto?enable=0")
+			b.callAPI("/clean?act=start")
+		case "clean":
 			b.CancelActiveGoTo()
 			b.callAPI("/silentGoto?enable=0")
 			b.callAPI("/clean?act=start&type=auto")

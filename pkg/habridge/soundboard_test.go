@@ -158,3 +158,52 @@ func TestSoundboardDiscoveryAndAutoReset(t *testing.T) {
 		t.Fatalf("unexpected state sequence: %+v", mc.publishes)
 	}
 }
+
+func TestPauseAndResumeCommandRouting(t *testing.T) {
+	var apiCalls []string
+	var apiMu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiMu.Lock()
+		apiCalls = append(apiCalls, r.URL.RequestURI())
+		apiMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	mc := newFakeMQTTClient()
+	b := NewBridge(Config{ControllerURL: srv.URL, RobotSN: "TESTSN", MQTTTopic: "ecovacs"}, srv.Client())
+	b.subscribeTopics(mc, "ecovacs/TESTSN", "ecovacs/TESTSN")
+
+	cmdHandler := mc.subs["ecovacs/TESTSN/command"]
+	segHandler := mc.subs["ecovacs/TESTSN/MapSegmentationCapability/clean/set"]
+	if cmdHandler == nil || segHandler == nil {
+		t.Fatalf("missing command or segment subscription")
+	}
+
+	drainCalls := func() []string {
+		apiMu.Lock()
+		defer apiMu.Unlock()
+		out := append([]string(nil), apiCalls...)
+		apiCalls = nil
+		return out
+	}
+
+	// 1. "start" forwards stateless /clean?act=start so the controller decides start vs resume from live robot state.
+	cmdHandler(mc, fakeMQTTMessage{topic: "ecovacs/TESTSN/command", payload: []byte("start")})
+	if got := drainCalls(); len(got) != 2 || got[1] != "/clean?act=start" {
+		t.Fatalf("expected stateless /clean?act=start for start command, got %v", got)
+	}
+
+	// 2. "pause" and explicit "resume" forward directly without bridge-side state caching.
+	cmdHandler(mc, fakeMQTTMessage{topic: "ecovacs/TESTSN/command", payload: []byte("pause")})
+	if got := drainCalls(); len(got) != 1 || got[0] != "/clean?act=pause" {
+		t.Fatalf("expected /clean?act=pause, got %v", got)
+	}
+
+	cmdHandler(mc, fakeMQTTMessage{topic: "ecovacs/TESTSN/command", payload: []byte("resume")})
+	if got := drainCalls(); len(got) != 2 || got[1] != "/clean?act=resume" {
+		t.Fatalf("expected /clean?act=resume, got %v", got)
+	}
+
+	_ = segHandler
+}

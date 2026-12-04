@@ -399,10 +399,12 @@ func handleClean(res http.ResponseWriter, req *http.Request) {
 	act := req.URL.Query().Get("act")
 	cleanType := req.URL.Query().Get("type")
 
-	if act == "pause" {
+	if act == "pause" || act == "p" {
 		publishXML(CleanPause)
-	} else if act == "stop" {
+	} else if act == "stop" || act == "halt" || act == "h" {
 		publishXML(CleanStop)
+	} else if act == "resume" || act == "r" {
+		publishXML(CleanResume)
 	} else if cleanType == "spot_area" || cleanType == "SpotArea" {
 		p := req.URL.Query().Get("p")
 		sa := req.URL.Query().Get("sa")
@@ -418,7 +420,14 @@ func handleClean(res http.ResponseWriter, req *http.Request) {
 		p := req.URL.Query().Get("p")
 		publishXML(CleanCustomArea(p, 1))
 	} else {
-		publishXML(Clean(act, cleanType))
+		statusMu.RLock()
+		isPaused := ChargingState == "Paused"
+		statusMu.RUnlock()
+		if isPaused && (act == "" || act == "start" || act == "s") && (cleanType == "" || cleanType == "auto") {
+			publishXML(CleanResume)
+		} else {
+			publishXML(Clean(act, cleanType))
+		}
 	}
 
 	res.WriteHeader(http.StatusOK)

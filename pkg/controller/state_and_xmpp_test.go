@@ -851,3 +851,95 @@ func TestEmptyIqResultAckAndPerPacketNoiseSuppressed(t *testing.T) {
 		t.Fatalf("expected router warning for genuinely unknown stanza, got:\n%s", logBuf.String())
 	}
 }
+
+func TestHandleCleanResumesWhenPausedInsteadOfAutoClean(t *testing.T) {
+	serverConn, clientConn := net.Pipe()
+	var sentMu sync.Mutex
+	var sentMsgs []string
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 4096)
+		for {
+			n, err := clientConn.Read(buf)
+			if n > 0 {
+				sentMu.Lock()
+				sentMsgs = append(sentMsgs, string(buf[:n]))
+				sentMu.Unlock()
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	botLock.Lock()
+	origBot := activeXmppBot
+	activeXmppBot = &XmppBotSession{
+		conn:    serverConn,
+		sn:      "E0000000000000000000",
+		jid:     "E0000000000000000000@115.ecosys.net/atom",
+		isReady: true,
+	}
+	botLock.Unlock()
+
+	statusMu.Lock()
+	origState := ChargingState
+	statusMu.Unlock()
+
+	defer func() {
+		_ = serverConn.Close()
+		_ = clientConn.Close()
+		<-done
+
+		botLock.Lock()
+		activeXmppBot = origBot
+		botLock.Unlock()
+
+		statusMu.Lock()
+		ChargingState = origState
+		statusMu.Unlock()
+	}()
+
+	popLastSent := func() string {
+		time.Sleep(15 * time.Millisecond)
+		sentMu.Lock()
+		defer sentMu.Unlock()
+		if len(sentMsgs) == 0 {
+			return ""
+		}
+		last := sentMsgs[len(sentMsgs)-1]
+		sentMsgs = nil
+		return last
+	}
+
+	// 1. Starting from SlotCharging sends a normal auto clean (<clean act="s" ... type="auto"/>).
+	statusMu.Lock()
+	ChargingState = "SlotCharging"
+	statusMu.Unlock()
+	handleClean(httptest.NewRecorder(), httptest.NewRequest("POST", "/clean?act=start", nil))
+	if msg := popLastSent(); !strings.Contains(msg, `act="s"`) || !strings.Contains(msg, `type="auto"`) {
+		t.Fatalf("expected auto start XML when docked, got: %s", msg)
+	}
+
+	// 2. Generic start while Paused upgrades to CleanResume (<clean act="r"/>) instead of wiping paused room/zone clean.
+	statusMu.Lock()
+	ChargingState = "Paused"
+	statusMu.Unlock()
+	handleClean(httptest.NewRecorder(), httptest.NewRequest("POST", "/clean?act=start", nil))
+	if msg := popLastSent(); !strings.Contains(msg, `act="r"`) || strings.Contains(msg, `type="auto"`) {
+		t.Fatalf("expected <clean act=\"r\"/> resume XML when Paused, got: %s", msg)
+	}
+
+	// 3. Explicit act=resume always sends <clean act="r"/>.
+	handleClean(httptest.NewRecorder(), httptest.NewRequest("POST", "/clean?act=resume", nil))
+	if msg := popLastSent(); !strings.Contains(msg, `act="r"`) {
+		t.Fatalf("expected <clean act=\"r\"/> for explicit act=resume, got: %s", msg)
+	}
+
+	// 4. Selecting a specific room while Paused still starts that new SpotArea clean.
+	handleClean(httptest.NewRecorder(), httptest.NewRequest("POST", "/clean?act=s&type=spot_area&sa=4", nil))
+	if msg := popLastSent(); !strings.Contains(msg, `act="s"`) || !strings.Contains(msg, `type="SpotArea"`) || !strings.Contains(msg, `mid="4"`) {
+		t.Fatalf("expected explicit SpotArea clean while Paused to start room 4, got: %s", msg)
+	}
+}
