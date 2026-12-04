@@ -72,18 +72,20 @@
 #define OFF_POSE_X      0x2c08  /* float pose X */
 #define OFF_POSE_Y      0x2c0c  /* float pose Y */
 
-/* VFH+ 72-sector polar histogram parameters (matching Ozmo 950 libDeebot/libvfh point-to-point transit) */
-#define VFH_SECTORS         72
-#define VFH_SECTOR_DEG      5.0f
-#define VFH_ROBOT_EFF_MM    185.0f  /* 177mm 930 radius + 8mm margin so 70cm doorways remain open at 0 deg */
-#define VFH_SCAN_MAX_MM     750.0f  /* Consider obstacles within 750mm for histogram */
-#define VFH_TRIGGER_MAX_MM  330.0f  /* Trigger avoidance only when unexpected obstacle < 330mm ahead */
-#define VFH_TRIGGER_MIN_MM  155.0f  /* Ignore self-reflections inside chassis */
-#define VFH_CORRIDOR_Y_MM   172.0f  /* Strictly inside 350mm chassis width so door jambs do not trigger */
-#define VFH_MIN_CONFIRM_PTS 3       /* Require >=3 Lidar hits to avoid single-ray noise */
-#define VFH_MAX_STEER_SEC   12      /* +-60 deg (12 * 5 deg) valley search window */
-#define VFH_MIN_VALLEY_W    2       /* Minimum contiguous free sectors (10 deg) */
-#define VFH_MAX_PTS         720
+/* VFH+ 72-sector polar histogram parameters (narrow-doorway safe: >=45cm closets & 70cm doors) */
+#define VFH_SECTORS           72
+#define VFH_SECTOR_DEG        5.0f
+#define VFH_ROBOT_EFF_MM      178.0f  /* Exact 930 chassis radius so narrow 45-50cm closet doors stay open */
+#define VFH_SCAN_MAX_MM       650.0f  /* Consider obstacles within 650mm for histogram */
+#define VFH_TRIGGER_MAX_MM    265.0f  /* Trigger avoidance only when obstacle < 265mm in center path */
+#define VFH_TRIGGER_MIN_MM    155.0f  /* Ignore self-reflections inside chassis */
+#define VFH_CORRIDOR_Y_MM     120.0f  /* Center +-12cm path only so 45-50cm closet doorjambs never trigger */
+#define VFH_DOORWAY_HALF_Y_MM 90.0f   /* Inner +-9cm dead-center clearance check */
+#define VFH_DOORWAY_CLEAR_MM  700.0f  /* Open depth >= 700mm ahead = doorway opening -> pass straight through */
+#define VFH_MIN_CONFIRM_PTS   3       /* Require >=3 Lidar hits to avoid single-ray noise */
+#define VFH_MAX_STEER_SEC     13      /* +-65 deg valley search so 215-265mm center obstacles clear R_eff=178mm */
+#define VFH_MIN_VALLEY_W      2       /* Minimum contiguous free sectors (10 deg) */
+#define VFH_MAX_PTS           720
 
 /* Slew-rate limiter */
 #define MAX_ACCEL_STEP      4.5f
@@ -107,6 +109,21 @@
 #define STUCK_PULSE_COOLDOWN 4000
 #define STUCK_PULSE_SPEED    -12.0f
 
+/* 1D narrow-chute oscillation detector (custom 90s oriented-PCA strip check bridging into
+ * stock 930 stst_setStandStillDetrapFlag(1) at 0x3dc5c; complements stock 24cm 2D check at 0x4de60) */
+#define CHUTE_WIN_SAMPLES    90       /* 90 samples @ 1 Hz = ~90s active motion window */
+#define CHUTE_SAMPLE_MS      1000     /* 1s pose sampling interval while wheels active */
+#define CHUTE_MAX_GAP_MS     15000    /* Reset window if idle/paused > 15s */
+#define CHUTE_MIN_SPAN_MS    80000    /* Require >= 80s continuous window span */
+#define CHUTE_MAX_SPAN_MS    180000   /* Upper bound on window wall-clock span */
+#define CHUTE_MAX_MINOR_MM   260.0f   /* Oriented minor axis <= 260mm (~190mm in 38cm chute) */
+#define CHUTE_MAX_MAJOR_MM   1850.0f  /* Oriented major axis <= 1.85m (excludes hallways) */
+#define CHUTE_MIN_TRAVEL_MM  3200.0f  /* Cumulative travel >= 3.2m back-and-forth in slot */
+#define CHUTE_MIN_BUMPS      8        /* Require >= 8 distinct physical bumper presses */
+#define CHUTE_BUMP_RING_SZ   32
+#define CHUTE_BUMP_DEDUP_MS  600      /* Deduplicate rapid multi-switch bounce on single hit */
+#define CHUTE_COOLDOWN_MS    90000    /* 90s cooldown after triggering chute escape */
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -128,6 +145,7 @@ typedef void    (*copy_loc_to_800_fn)(void *map800);
 typedef void    (*refresh_800_to_400_fn)(void *map800, void *map400, void *pred_fn);
 typedef void    (*mark_vwall_fn)(int a, int b, int v1, int v2, void *map800);
 typedef uint32_t (*mc_follow_pt_fn)(void);
+typedef void    (*set_int_fn)(int val);
 
 static adjustSpeed_fn           real_adjustSpeed           = NULL;
 static dwb_bumpUpdate_fn        real_dwb_bumpUpdate        = NULL;
@@ -152,6 +170,8 @@ static void                    *fn_is8neighbours5Free800   = NULL;
 static alert_bool_fn            real_isChargerFrontPoseSet = NULL;
 static mark_vwall_fn            real_markVirtualWallToMap  = NULL;
 static mc_follow_pt_fn          real_mc_motion_followPoint = NULL;
+static void_fn                  real_stst_initPoseWindow   = NULL;
+static set_int_fn               real_stst_setDetrapFlag    = NULL;
 
 static __thread int g_follow_point_depth = 0;
 
@@ -184,6 +204,23 @@ static int      g_last_gy = -1;
 static uint64_t g_stuck_start_ms = 0;
 static uint64_t g_pulse_start_ms = 0;
 static uint64_t g_last_pulse_ms  = 0;
+
+/* Bounded-chute oscillation detector state */
+typedef struct {
+    float    x;
+    float    y;
+    uint64_t ts;
+} ChutePoseSample;
+
+static ChutePoseSample g_chute_ring[CHUTE_WIN_SAMPLES];
+static int             g_chute_head            = 0;
+static int             g_chute_count           = 0;
+static uint64_t        g_last_chute_sample_ms  = 0;
+static uint64_t        g_last_chute_escape_ms  = 0;
+static uint64_t        g_bump_ts_ring[CHUTE_BUMP_RING_SZ];
+static int             g_bump_ring_head        = 0;
+static int             g_bump_ring_count       = 0;
+static uint64_t        g_last_bump_ts          = 0;
 
 /* Docking, transit boost & VFH state / rate-limited logs */
 static uint64_t g_dock_active_until_ms    = 0;
@@ -275,6 +312,8 @@ static void ensure_symbols(void) {
         if (h_task_erg) {
             real_isChargerFrontPoseSet = (alert_bool_fn)dlsym(h_task_erg, "erg_isChargerFrontPoseSet");
             real_markVirtualWallToMap  = (mark_vwall_fn)dlsym(h_task_erg, "erg_markVirtualWallToMap");
+            real_stst_initPoseWindow   = (void_fn)dlsym(h_task_erg, "stst_initPoseWindow");
+            real_stst_setDetrapFlag    = (set_int_fn)dlsym(h_task_erg, "stst_setStandStillDetrapFlag");
         }
 
         void *h_ret = dlopen(RETURN_PLUGIN, RTLD_NOLOAD | RTLD_NOW);
@@ -338,6 +377,159 @@ static inline int get_live_pose_and_grid(float *out_x, float *out_y, int *out_gx
     if (out_x) *out_x = x;
     if (out_y) *out_y = y;
     mm_to_grid400(x, y, out_gx, out_gy);
+    return 1;
+}
+
+static inline void reset_chute_window_locked(void) {
+    g_chute_head           = 0;
+    g_chute_count          = 0;
+    g_last_chute_sample_ms = 0;
+    g_bump_ring_head       = 0;
+    g_bump_ring_count      = 0;
+    g_last_bump_ts         = 0;
+}
+
+/*
+ * 1 Hz rolling 90s PCA narrow-chute oscillation detector (caller holds g_nav_mutex).
+ * Stock 930 stst_checkCanNotMovingInStill_ShortTerm (0x4de60) requires both X and Y < 12cm
+ * (and T8's 40cm/70cm square box at 0x1243a0 false-positives on 930 bumper chair-edging).
+ * Returns 1 when >= CHUTE_MIN_BUMPS and >= CHUTE_MIN_TRAVEL_MM of back-and-forth motion
+ * remain trapped within an oriented <= 26cm x 1.85m slot, populating 3 heat grid cells.
+ */
+static int sample_and_check_chute_locked(uint64_t t,
+                                         int out_gx[3], int out_gy[3],
+                                         float *out_major, float *out_minor,
+                                         float *out_travel, int *out_bumps)
+{
+    if (g_last_chute_sample_ms != 0 && (t - g_last_chute_sample_ms) < CHUTE_SAMPLE_MS) {
+        return 0;
+    }
+
+    float px = 0.0f, py = 0.0f;
+    if (!get_live_pose_and_grid(&px, &py, NULL, NULL)) {
+        return 0;
+    }
+
+    /* Normalize pose to mm if ever reported in meters */
+    if (fabsf(px) > 0.001f && fabsf(px) <= 50.0f && fabsf(py) <= 50.0f) {
+        px *= 1000.0f;
+        py *= 1000.0f;
+    }
+
+    if (g_last_chute_sample_ms != 0 && (t - g_last_chute_sample_ms) > CHUTE_MAX_GAP_MS) {
+        g_chute_head  = 0;
+        g_chute_count = 0;
+    }
+    g_last_chute_sample_ms = t;
+
+    int write_idx = (g_chute_head + g_chute_count) % CHUTE_WIN_SAMPLES;
+    if (g_chute_count == CHUTE_WIN_SAMPLES) {
+        write_idx = g_chute_head;
+        g_chute_head = (g_chute_head + 1) % CHUTE_WIN_SAMPLES;
+    } else {
+        g_chute_count++;
+    }
+    g_chute_ring[write_idx].x  = px;
+    g_chute_ring[write_idx].y  = py;
+    g_chute_ring[write_idx].ts = t;
+
+    if (g_chute_count < CHUTE_WIN_SAMPLES) {
+        return 0;
+    }
+    if (g_last_chute_escape_ms != 0 && (t - g_last_chute_escape_ms) < CHUTE_COOLDOWN_MS) {
+        return 0;
+    }
+
+    uint64_t oldest_ts = g_chute_ring[g_chute_head].ts;
+    if (t <= oldest_ts) return 0;
+    uint64_t span_ms = t - oldest_ts;
+    if (span_ms < CHUTE_MIN_SPAN_MS || span_ms > CHUTE_MAX_SPAN_MS) {
+        return 0;
+    }
+
+    /* Fast O(32) gate: require >= CHUTE_MIN_BUMPS physical bumper hits in window */
+    int bumps = 0;
+    uint64_t bump_cutoff = (oldest_ts > 5000) ? (oldest_ts - 5000) : 0;
+    for (int i = 0; i < g_bump_ring_count; i++) {
+        int bidx = (g_bump_ring_head + i) % CHUTE_BUMP_RING_SZ;
+        if (g_bump_ts_ring[bidx] >= bump_cutoff) {
+            bumps++;
+        }
+    }
+    if (bumps < CHUTE_MIN_BUMPS) {
+        return 0;
+    }
+
+    float mx = 0.0f, my = 0.0f, travel = 0.0f;
+    for (int i = 0; i < CHUTE_WIN_SAMPLES; i++) {
+        int idx = (g_chute_head + i) % CHUTE_WIN_SAMPLES;
+        float sx = g_chute_ring[idx].x;
+        float sy = g_chute_ring[idx].y;
+        mx += sx;
+        my += sy;
+        if (i > 0) {
+            int pidx = (g_chute_head + i - 1) % CHUTE_WIN_SAMPLES;
+            float dx = sx - g_chute_ring[pidx].x;
+            float dy = sy - g_chute_ring[pidx].y;
+            travel += sqrtf(dx * dx + dy * dy);
+        }
+    }
+    if (travel < CHUTE_MIN_TRAVEL_MM) {
+        return 0;
+    }
+
+    mx /= (float)CHUTE_WIN_SAMPLES;
+    my /= (float)CHUTE_WIN_SAMPLES;
+
+    float cxx = 0.0f, cyy = 0.0f, cxy = 0.0f;
+    for (int i = 0; i < CHUTE_WIN_SAMPLES; i++) {
+        int idx = (g_chute_head + i) % CHUTE_WIN_SAMPLES;
+        float dx = g_chute_ring[idx].x - mx;
+        float dy = g_chute_ring[idx].y - my;
+        cxx += dx * dx;
+        cyy += dy * dy;
+        cxy += dx * dy;
+    }
+
+    float ang = 0.5f * atan2f(2.0f * cxy, cxx - cyy);
+    float ux = cosf(ang), uy = sinf(ang);
+    float vx = -uy,       vy = ux;
+
+    float min_u =  1e9f, max_u = -1e9f;
+    float min_v =  1e9f, max_v = -1e9f;
+    for (int i = 0; i < CHUTE_WIN_SAMPLES; i++) {
+        int idx = (g_chute_head + i) % CHUTE_WIN_SAMPLES;
+        float dx = g_chute_ring[idx].x - mx;
+        float dy = g_chute_ring[idx].y - my;
+        float pu = dx * ux + dy * uy;
+        float pv = dx * vx + dy * vy;
+        if (pu < min_u) min_u = pu;
+        if (pu > max_u) max_u = pu;
+        if (pv < min_v) min_v = pv;
+        if (pv > max_v) max_v = pv;
+    }
+
+    float major_mm = max_u - min_u;
+    float minor_mm = max_v - min_v;
+    if (minor_mm > major_mm) {
+        float tmp = minor_mm; minor_mm = major_mm; major_mm = tmp;
+    }
+
+    if (minor_mm > CHUTE_MAX_MINOR_MM || major_mm > CHUTE_MAX_MAJOR_MM) {
+        return 0;
+    }
+
+    mm_to_grid400(mx + min_u * ux, my + min_u * uy, &out_gx[0], &out_gy[0]);
+    mm_to_grid400(mx,              my,              &out_gx[1], &out_gy[1]);
+    mm_to_grid400(mx + max_u * ux, my + max_u * uy, &out_gx[2], &out_gy[2]);
+
+    if (out_major)  *out_major  = major_mm;
+    if (out_minor)  *out_minor  = minor_mm;
+    if (out_travel) *out_travel = travel;
+    if (out_bumps)  *out_bumps  = bumps;
+
+    reset_chute_window_locked();
+    g_last_chute_escape_ms = t;
     return 1;
 }
 
@@ -453,26 +645,33 @@ static int apply_vfh_plus(float *io_left, float *io_right, uint64_t now) {
     int n_pts = *(const int32_t *)(lds + OFF_LDS_COUNT);
     if (n_pts < 20 || n_pts > VFH_MAX_PTS) return 0;
 
-    /* Pass 1: Check forward danger corridor (px in [155..460] mm, |py| < 205 mm) */
+    /* Pass 1: Check center danger corridor (px in [155..265] mm, |py| <= 120 mm)
+     * plus straight-ahead doorway sightline (|py| <= 105 mm). */
     int danger_hits = 0;
-    float closest_front_mm = VFH_TRIGGER_MAX_MM;
+    float closest_front_mm  = VFH_TRIGGER_MAX_MM;
+    float closest_center_mm = 4500.0f;
 
     for (int i = 0; i < n_pts; i++) {
         const uint8_t *pt = lds + OFF_LDS_BASE + i * OFF_LDS_STRIDE;
         float dist = *(const float *)(pt + OFF_LDS_DIST);
-        if (!isfinite(dist) || dist < VFH_TRIGGER_MIN_MM || dist > VFH_SCAN_MAX_MM) continue;
+        if (!isfinite(dist) || dist < VFH_TRIGGER_MIN_MM || dist > 4500.0f) continue;
 
         float px = *(const float *)(pt + OFF_LDS_PX);
         float py = *(const float *)(pt + OFF_LDS_PY);
         if (!isfinite(px) || !isfinite(py)) continue;
 
-        if (px >= VFH_TRIGGER_MIN_MM && px <= VFH_TRIGGER_MAX_MM && fabsf(py) <= VFH_CORRIDOR_Y_MM) {
+        if (px >= VFH_TRIGGER_MIN_MM && fabsf(py) <= VFH_DOORWAY_HALF_Y_MM) {
+            if (px < closest_center_mm) closest_center_mm = px;
+        }
+        if (dist <= VFH_SCAN_MAX_MM &&
+            px >= VFH_TRIGGER_MIN_MM && px <= VFH_TRIGGER_MAX_MM && fabsf(py) <= VFH_CORRIDOR_Y_MM) {
             danger_hits++;
             if (dist < closest_front_mm) closest_front_mm = dist;
         }
     }
 
-    if (danger_hits < VFH_MIN_CONFIRM_PTS) return 0;
+    /* Open sightline >= 700mm dead ahead means we are aligned with a narrow doorway — never deflect */
+    if (danger_hits < VFH_MIN_CONFIRM_PTS || closest_center_mm >= VFH_DOORWAY_CLEAR_MM) return 0;
 
     /* Pass 2: Build 72-sector robot-radius-inflated polar obstacle histogram */
     uint8_t blocked[VFH_SECTORS];
@@ -584,6 +783,10 @@ void adjustSpeed(float left, float right) {
     float out_l = left;
     float out_r = right;
     int report_stall_gx = -1, report_stall_gy = -1;
+    int chute_escaped = 0;
+    int chute_gx[3] = {-1, -1, -1}, chute_gy[3] = {-1, -1, -1};
+    float chute_maj = 0.0f, chute_min = 0.0f, chute_trav = 0.0f;
+    int chute_bumps = 0;
 
     pthread_mutex_lock(&g_nav_mutex);
 
@@ -723,6 +926,13 @@ void adjustSpeed(float left, float right) {
             g_curr_stall_ms = 0;
         }
 
+        /* 1 Hz bounded-chute oscillation check during active sweeping (non-transit, non-docking) */
+        if (!docking_active && g_follow_point_depth == 0 &&
+            (fabsf(left) > 2.0f || fabsf(right) > 2.0f)) {
+            chute_escaped = sample_and_check_chute_locked(
+                t, chute_gx, chute_gy, &chute_maj, &chute_min, &chute_trav, &chute_bumps);
+        }
+
         /* VFH+ Lidar dynamic obstacle steering ONLY during point-to-point A* transit
          * (mc_motion_followPoint), matching Ozmo 950 libDeebot architecture so room zig-zag
          * passes and wall-following reach baseboards and turn cleanly without interference. */
@@ -772,12 +982,38 @@ void adjustSpeed(float left, float right) {
 
     pthread_mutex_unlock(&g_nav_mutex);
 
+    if (chute_escaped) {
+        if (!real_stst_setDetrapFlag) {
+            void *h_task_erg = dlopen(ERGODIC_PLUGIN, RTLD_NOLOAD | RTLD_NOW);
+            if (h_task_erg) {
+                real_stst_setDetrapFlag = (set_int_fn)dlsym(h_task_erg, "stst_setStandStillDetrapFlag");
+            }
+        }
+        log_msg("[NAV-BOOST] Chute oscillation detected: span=%.0fx%.0fmm travel=%.0fmm bumps=%d near (%d,%d) -> StandStillDetrap + heat\n",
+                chute_maj, chute_min, chute_trav, chute_bumps, chute_gx[1], chute_gy[1]);
+        for (int k = 0; k < 3; k++) {
+            int dup = 0;
+            for (int j = 0; j < k; j++) {
+                if (chute_gx[j] == chute_gx[k] && chute_gy[j] == chute_gy[k]) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (!dup && chute_gx[k] >= 0 && chute_gy[k] >= 0) {
+                report_heat(chute_gx[k], chute_gy[k], 5);
+            }
+        }
+        if (real_stst_setDetrapFlag) {
+            real_stst_setDetrapFlag(1);
+        }
+    }
+
     real_adjustSpeed(out_l, out_r);
 }
 
 /*
- * 2. Bump pose tracker (updates last grid pose for real stuck/stall handlers without
- *    marking normal furniture/wall taps as danger zones)
+ * 2. Bump pose & timestamp tracker (updates last grid pose and bounded-chute bump ring
+ *    without marking normal open-floor furniture/wall taps as danger zones)
  */
 void dwb_bumpUpdateInGridMapAndReduced(float x, float y, float theta) {
     if (!is_medusa_process()) {
@@ -795,9 +1031,21 @@ void dwb_bumpUpdateInGridMapAndReduced(float x, float y, float theta) {
     mm_to_grid400(x, y, &gx, &gy);
     if (gx < 0 || gx >= 400 || gy < 0 || gy >= 400) return;
 
+    uint64_t t = now_ms();
     pthread_mutex_lock(&g_nav_mutex);
     g_last_gx = gx;
     g_last_gy = gy;
+    if (g_last_bump_ts == 0 || (t - g_last_bump_ts) >= CHUTE_BUMP_DEDUP_MS) {
+        g_last_bump_ts = t;
+        int widx = (g_bump_ring_head + g_bump_ring_count) % CHUTE_BUMP_RING_SZ;
+        if (g_bump_ring_count == CHUTE_BUMP_RING_SZ) {
+            widx = g_bump_ring_head;
+            g_bump_ring_head = (g_bump_ring_head + 1) % CHUTE_BUMP_RING_SZ;
+        } else {
+            g_bump_ring_count++;
+        }
+        g_bump_ts_ring[widx] = t;
+    }
     pthread_mutex_unlock(&g_nav_mutex);
 }
 
@@ -978,6 +1226,24 @@ uint32_t mc_motion_followPoint(void) {
     uint32_t ret = real_mc_motion_followPoint();
     g_follow_point_depth--;
     return ret;
+}
+
+void stst_initPoseWindow(void) {
+    ensure_symbols();
+    if (!real_stst_initPoseWindow) {
+        void *h_task_erg = dlopen(ERGODIC_PLUGIN, RTLD_NOLOAD | RTLD_NOW);
+        if (h_task_erg) {
+            real_stst_initPoseWindow = (void_fn)dlsym(h_task_erg, "stst_initPoseWindow");
+        }
+    }
+    if (is_medusa_process()) {
+        pthread_mutex_lock(&g_nav_mutex);
+        reset_chute_window_locked();
+        pthread_mutex_unlock(&g_nav_mutex);
+    }
+    if (real_stst_initPoseWindow) {
+        real_stst_initPoseWindow();
+    }
 }
 
 int erg_isChargerFrontPoseSet(void) {
