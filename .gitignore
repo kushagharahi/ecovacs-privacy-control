@@ -64,3 +64,5 @@ custom_sounds/sounds.json
 
 # Local agent directives & private homelab runbooks
 AGENTS.md
+robot_patches/deploy_k8s.sh
+fw_mcp.py
