@@ -43,7 +43,7 @@
 #define OFF_LDS_COUNT  0x2be8
 
 /* Tuning */
-#define ROOM_MAX_MS        240000ULL
+#define ROOM_MAX_MS        300000ULL
 #define TARGET_WALL_MM      185.0f   /* ~0.8cm from 177mm bumper (tight side-brush sweep) */
 #define FRONT_CLEAR_MM      192.0f   /* Tuck deep into corners/object bases before turning left */
 #define FRONT_RESUME_MM     212.0f   /* Tight hysteresis so Mode 4 doesn't over-rotate away */
@@ -292,6 +292,33 @@ static int find_nearest_wall_angle(float x_mm, float y_mm, float th_rad,
     if (out_ang)  *out_ang  = atan2f(wy - y_mm, wx - x_mm);
     if (out_dist) *out_dist = hypotf(wx - x_mm, wy - y_mm);
     return 1;
+}
+
+/* Prefer forward-right (-115..+35 deg) wall on lost-wall bailout so we don't snap back to the wall we just left */
+static int find_fwd_right_wall_angle(float x_mm, float y_mm, float th_rad,
+                                     float *out_ang, float *out_dist) {
+    const uint8_t *lds = (pp_lds && *pp_lds) ? (const uint8_t *)(*pp_lds) : NULL;
+    if (lds) {
+        int n = *(const int32_t *)(lds + OFF_LDS_COUNT);
+        if (n < 0) n = 0;
+        if (n > 400) n = 400;
+        float best_d = 9999.0f, best_a = 0.0f;
+        for (int i = 0; i < n; i++) {
+            const uint8_t *pt = lds + OFF_LDS_PTS + i * 24;
+            float ang = *(const float *)(pt + 0x04);
+            float dist = *(const float *)(pt + 0x08);
+            if (!isfinite(ang) || !isfinite(dist) || dist < 120.0f || dist > 3500.0f) continue;
+            float deg = wrap_pi(ang) * 57.2957795f;
+            if (deg < -115.0f || deg > 35.0f) continue;
+            if (dist < best_d) { best_d = dist; best_a = ang; }
+        }
+        if (best_d < 3500.0f) {
+            if (out_ang)  *out_ang  = wrap_pi(th_rad + best_a);
+            if (out_dist) *out_dist = best_d;
+            return 1;
+        }
+    }
+    return find_nearest_wall_angle(x_mm, y_mm, th_rad, out_ang, out_dist);
 }
 
 static void init_syms(void) {
@@ -583,16 +610,16 @@ void followWallAtEnd(void) {
         } else {
             /* Tight corner pivot (8.5, -0.5) ONLY when a visible corner is right behind us
              * (d_br < 350mm); don't count that pivot toward open-floor lost-wall bailout.
-             * In true open space (d_br >= 350mm), arc gently and bail after 125 deg or 550mm. */
+             * In true open space (d_br >= 350mm), arc gently and bail after 125 deg or 900mm. */
             if (d_br < 350.0f) {
                 g_wrap_turn = 0.0f; g_wrap_dist = 0.0f;
                 cmd_l = 8.5f; cmd_r = -0.5f;
             } else {
                 g_wrap_turn += -dth;
                 if (step < 500.0f) g_wrap_dist += step;
-                if (g_wrap_turn > 2.20f || g_wrap_dist > 550.0f) {
+                if (g_wrap_turn > 2.20f || g_wrap_dist > 900.0f) {
                     float wang = th;
-                    if (find_nearest_wall_angle(x, y, th, &wang, NULL)) {
+                    if (find_fwd_right_wall_angle(x, y, th, &wang, NULL)) {
                         p_log("[PERIMETER] Room %d lost wall (wrap=%.2frad/%.0fmm) -> seek nearest wall\n",
                               g_room_idx, g_wrap_turn, g_wrap_dist);
                         g_mode = 0; g_seek_ang = wang; g_t_act = t; g_wrap_turn = 0.0f; g_wrap_dist = 0.0f;
@@ -628,7 +655,6 @@ void erg_ergodicTaskCommonHandler(void) {
         float x = g_lx, y = g_ly, th = g_lth;
         float d_f = 9999.0f, d_fr = 9999.0f, d_r = 9999.0f, d_br = 9999.0f;
         g_mode = 1;
-        g_t_bump = 0; g_wrap_turn = 0.0f; g_wrap_dist = 0.0f;
         if (read_pose_bump(&x, &y, &th, NULL)) {
             scan_sectors(x, y, th, &d_f, &d_fr, &d_r, &d_br);
             if (d_r >= WALL_LOST_MM) {
