@@ -201,9 +201,8 @@ load () {
 
 unload () {
 \tstop_script
-\tkillall -9 medusa 2>/dev/null
+\tkillall -9 medusa mdsctl get_audio_help.sh mds_wukong_get_best_iot_svr.sh wget 2>/dev/null
 \trm -f /tmp/medusa.pid /tmp/lock.file /tmp/mds_cmd.sock 2>/dev/null
-\tkillall wget 2>/dev/null
 \tsleep 1
 }
 
@@ -241,13 +240,8 @@ case "$1" in
         fi
 
         MEDUSA_PID=$(pidof medusa | awk '{print $1}')
-        if [ -n "$MEDUSA_PID" ]; then
-            if ! grep -q "LD_PRELOAD" "/proc/$MEDUSA_PID/environ" 2>/dev/null; then
-                killall -9 medusa 2>/dev/null
-                rm -f /tmp/medusa.pid /tmp/lock.file 2>/dev/null
-                sleep 1
-                "$TARGET" start
-            fi
+        if [ -z "$MEDUSA_PID" ] || ! grep -q "LD_PRELOAD" "/proc/$MEDUSA_PID/environ" 2>/dev/null; then
+            "$TARGET" restart
         fi
     fi
     ;;
