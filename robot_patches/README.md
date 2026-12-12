@@ -94,6 +94,17 @@ Instead, our patching architecture leverages dynamic `LD_PRELOAD` injection:
   - Runs stock scoring first; for near-miss candidates (`stock_rate` in `[0.45, 0.82)` with `>= 50` rays), re-evaluates with T8-inspired `DistanceFilter` (`250–4000mm`) and a full 3×3 neighborhood (including diagonals) to rescue genuine structural wall matches while never boosting low-confidence (`< 0.45`) wrong-room matches.
 - **Runtime Log**: `/tmp/fast_reloc.log`
 
+### G. `libldsbump` (LiDAR Turret Microswitch One-Shot & Anti-Infinite-Reverse Guard)
+- **Directory**: `robot_patches/libldsbump/`
+- **Output Binary**: `libldsbump.so`
+- **Problem Solved**:
+  - When dust, hair, or cap binding causes the top LiDAR turret cap microswitch (`LDSBump`, MCU `OnOff` type `0` bit `0x20` -> `BUMP` bits `0x30` -> `pAdapterDeebot_9[0x11]`) to stick closed or chatter in open floor, factory firmware enters an infinite reverse loop: `returnBackByBumpType4Erg` (`0x2181c`, `case 4`) backs straight up `300mm`/`4s`, `bumpStuckCheckAndHandle` (`0x2119c`) escalates to `dtp_DeTrapInit`, and `dtp_DeTrap` Stage 3 (`FUN_0001e27c` at `0x1e27c`) resets `backTime` every 20ms tick while commanding `adjustSpeed(-10, -10)` — resetting every `1000mm` (`FUN_0001bb64`) across open space until `stst_checkCanNotMovingInStill` (`0x4dc94`) aborts the clean with `isStandStillError = 1`.
+  - Also fixes an uninitialized 4-byte stack buffer (`local_c`) in `MdsDealWithOnOffMsg` (`0x2b078`).
+- **Interception Mechanism**:
+  - Hooks `MdsDealWithOnOffMsg`, `mdsDealWithRobotBumpSignal`, and `mdsDealWithAlertMsg` (`plug_mmi_periph.so`) plus `MdsTaskUpdateAdapterParameters` (`plug_medusa_plugin_task_ergodic.so`).
+  - Treats `LDSBump` as an edge-triggered one-shot pulse (`<= 1500ms` and `<= 200mm` displacement): genuine `7.5–10.2cm` low-furniture overhangs still back out cleanly and report soft heat to `libdirectpath`, while a sticky switch is auto-masked to `0` across all consumers (`pAdapterDeebot_9[0x11]`, `alert_elem+0x28`, `task_elem+0xac`) until it physically releases cleanly for `>= 800ms` (with `2.5s` cooldown and vibration-chatter lockout), preserving full front bumper protection.
+- **Runtime Log**: `/tmp/lds_bump.log`
+
 ---
 
 ## 3. Compilation
